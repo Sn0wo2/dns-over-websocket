@@ -1,11 +1,9 @@
 use std::collections::HashSet;
 
-use crate::message::WireQuery;
-use crate::utils::decode_dns;
+use crate::message::{WireQuery, decode_dns, from_json};
 use crate::{Error, MAX_DNS_BYTES, Query, Response, Status};
 
 #[derive(Debug)]
-#[allow(clippy::exhaustive_enums)]
 pub enum Incoming {
     Query(Query),
     Reply(Response),
@@ -31,24 +29,19 @@ impl Server {
     }
 
     pub fn receive(&mut self, text: &str) -> Result<Incoming, Error> {
-        let wire = serde_json::from_str::<WireQuery>(text).map_err(|_| Error::InvalidMessage)?;
-        if self.pending.contains(&wire.id) {
+        let WireQuery { id, dns } = from_json(text)?;
+        if self.pending.contains(&id) {
             return Err(Error::DuplicateId);
         }
-        let Ok(dns) = decode_dns(&wire.dns, self.max_dns_bytes, false) else {
-            return Ok(Incoming::Reply(Response::Failure {
-                id: wire.id,
-                status: Status::InvalidQuery,
-            }));
+        let status = match decode_dns(&dns, self.max_dns_bytes, false) {
+            Err(_) => Status::InvalidQuery,
+            Ok(_) if self.pending.len() >= self.max_pending => Status::Overloaded,
+            Ok(dns) => {
+                self.pending.insert(id);
+                return Ok(Incoming::Query(Query { id, dns }));
+            }
         };
-        if self.pending.len() >= self.max_pending {
-            return Ok(Incoming::Reply(Response::Failure {
-                id: wire.id,
-                status: Status::Overloaded,
-            }));
-        }
-        self.pending.insert(wire.id);
-        Ok(Incoming::Query(Query { id: wire.id, dns }))
+        Ok(Incoming::Reply(Response::Failure { id, status }))
     }
 
     pub fn finish(&mut self, response: &Response) -> Result<String, Error> {

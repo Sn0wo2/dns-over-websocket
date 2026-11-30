@@ -1,37 +1,36 @@
+use std::fmt;
+
 use subtle::Choice;
 
-use crate::utils::constant_time_eq_unique;
+use crate::utils::{constant_time_eq_unique, header_values};
 use crate::{PATH, SUBPROTOCOL};
 
 #[derive(Clone, Default)]
-#[allow(clippy::exhaustive_structs)]
 pub struct Auth {
     pub path: Option<String>,
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
 }
 
-#[allow(clippy::exhaustive_structs)]
 pub struct Request<'a> {
     pub path: &'a str,
     pub query: Option<&'a str>,
     pub headers: &'a [(&'a str, &'a str)],
 }
 
-impl std::fmt::Debug for Auth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Auth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Auth").finish_non_exhaustive()
     }
 }
 
-impl std::fmt::Debug for Request<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Request").finish_non_exhaustive()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(clippy::exhaustive_enums)]
 pub enum ServerHandshakeError {
     NotFound,
     Forbidden,
@@ -49,7 +48,6 @@ impl ServerHandshakeError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(clippy::exhaustive_enums)]
 pub enum ClientHandshakeError {
     MissingProtocol,
     InvalidProtocol,
@@ -63,47 +61,27 @@ pub fn validate_server_request(
         return Err(ServerHandshakeError::NotFound);
     }
 
+    let query = request.query.unwrap_or_default().as_bytes();
     let mut matched = Choice::from(1);
-
-    if !auth.query.is_empty() {
-        let query = request
-            .query
-            .into_iter()
-            .flat_map(|query| form_urlencoded::parse(query.as_bytes()))
-            .collect::<Vec<_>>();
-
-        for (name, expected) in &auth.query {
-            matched &= constant_time_eq_unique(
-                query
-                    .iter()
-                    .filter(|(candidate, _)| candidate.as_ref() == name)
-                    .map(|(_, value)| value.as_ref()),
-                expected,
-            );
-        }
-    }
-
-    for (name, expected) in &auth.headers {
+    for (name, expected) in &auth.query {
         matched &= constant_time_eq_unique(
-            request
-                .headers
-                .iter()
-                .filter(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
-                .map(|(_, value)| *value),
+            form_urlencoded::parse(query)
+                .filter(|(key, _)| key == name)
+                .map(|(_, value)| value),
             expected,
         );
     }
-
+    for (name, expected) in &auth.headers {
+        matched &= constant_time_eq_unique(header_values(request.headers, name), expected);
+    }
     if !bool::from(matched) {
         return Err(ServerHandshakeError::Forbidden);
     }
 
-    if !request.headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("sec-websocket-protocol")
-            && value
-                .split(',')
-                .any(|protocol| protocol.trim_matches([' ', '\t']) == SUBPROTOCOL)
-    }) {
+    if !header_values(request.headers, "sec-websocket-protocol")
+        .flat_map(|value| value.split(','))
+        .any(|protocol| protocol.trim_matches([' ', '\t']) == SUBPROTOCOL)
+    {
         return Err(ServerHandshakeError::UnsupportedProtocol);
     }
 
@@ -111,11 +89,7 @@ pub fn validate_server_request(
 }
 
 pub fn validate_client_response(headers: &[(&str, &str)]) -> Result<(), ClientHandshakeError> {
-    let mut protocols = headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
-        .map(|(_, value)| *value);
-
+    let mut protocols = header_values(headers, "sec-websocket-protocol");
     match (protocols.next(), protocols.next()) {
         (None, _) => Err(ClientHandshakeError::MissingProtocol),
         (Some(SUBPROTOCOL), None) => Ok(()),
